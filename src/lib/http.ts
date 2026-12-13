@@ -26,8 +26,8 @@ export function cookieToken(request: Request): string | undefined {
     .find((part) => part.startsWith(`${auth.COOKIE}=`))
     ?.slice(auth.COOKIE.length + 1);
 }
-function userFor(request: Request): User {
-  const user = auth.userForSession(cookieToken(request));
+async function userFor(request: Request): Promise<User> {
+  const user = await auth.userForSession(cookieToken(request));
   assert(user, 401, "Sign in to continue.");
   return user;
 }
@@ -104,7 +104,7 @@ async function reportBody(request: Request) {
     415,
     "Submit reports using multipart form data.",
   );
-  const bytes = await boundedBody(request, 5 * 1024 * 1024 + 64 * 1024);
+  const bytes = await boundedBody(request, 4 * 1024 * 1024 + 64 * 1024);
   let form: FormData;
   try {
     form = await new Response(Buffer.from(bytes), {
@@ -158,31 +158,31 @@ export async function handle(request: Request): Promise<Response> {
     if (["POST", "PATCH", "DELETE", "PUT"].includes(method))
       assertOrigin(request);
     if (method === "GET" && segments.join("/") === "session")
-      return json({ user: auth.userForSession(cookieToken(request)) });
+      return json({ user: await auth.userForSession(cookieToken(request)) });
     if (segments[0] === "profiles" && segments.length === 2 && method === "GET") {
-      const profile = db().prepare(`SELECT u.id, u.name, u.role, u.created_at AS createdAt,
+      const profile = await db().prepare(`SELECT u.id, u.name, u.role, u.created_at AS createdAt,
         w.address AS walletAddress FROM users u LEFT JOIN public_wallets w ON w.user_id=u.id
         WHERE u.id=? AND u.role='TEAM'`).get(segments[1]);
       assert(profile, 404, "Profile not found.");
       return json({ profile });
     }
     if (segments.join("/") === "wallet" && method === "GET") {
-      const user = userFor(request);
-      const wallet = db().prepare("SELECT address FROM public_wallets WHERE user_id=?").get(user.id) as { address: string } | undefined;
+      const user = await userFor(request);
+      const wallet = await db().prepare("SELECT address FROM public_wallets WHERE user_id=?").get(user.id) as unknown as { address: string } | undefined;
       return json({ address: wallet?.address ?? null });
     }
     if (segments.join("/") === "wallet" && method === "POST") {
-      const user = userFor(request);
+      const user = await userFor(request);
       assert(user.role === "TEAM", 403, "Only team profiles can publish a wallet.");
       const body = await jsonBody(request) as { address?: unknown };
       assert(body && (body.address === null || (typeof body.address === "string" && /^ckt1[023456789acdefghjklmnpqrstuvwxyz]{20,200}$/.test(body.address))), 400, "Provide a valid-looking CKB testnet address.");
-      if (body.address === null) db().prepare("DELETE FROM public_wallets WHERE user_id=?").run(user.id);
-      else db().prepare("INSERT INTO public_wallets(user_id,address) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET address=excluded.address").run(user.id, body.address as string);
+      if (body.address === null) await db().prepare("DELETE FROM public_wallets WHERE user_id=?").run(user.id);
+      else await db().prepare("INSERT INTO public_wallets(user_id,address) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET address=excluded.address").run(user.id, body.address as string);
       return json({ ok: true });
     }
     if (segments[0] === "auth" && segments.length === 2 && method === "POST") {
       if (segments[1] === "logout") {
-        auth.destroySession(cookieToken(request));
+        await auth.destroySession(cookieToken(request));
         return json({ ok: true }, 200, {
           "Set-Cookie": auth.sessionCookie("", true),
         });
@@ -192,18 +192,18 @@ export async function handle(request: Request): Promise<Response> {
         404,
         "Endpoint not found.",
       );
-      auth.rateLimit(authRateKey(request), 60, 60000);
+      await auth.rateLimit(authRateKey(request), 60, 60000);
       if (segments[1] === "verify-email") {
-        auth.rateLimit(`verify:${authRateKey(request)}`, 20, 15 * 60000);
+        await auth.rateLimit(`verify:${authRateKey(request)}`, 20, 15 * 60000);
         await auth.verifyEmail(await jsonBody(request));
         return json({ ok: true });
       }
       if (segments[1] === "resend-verification") {
         const body = await jsonBody(request) as { email?: unknown };
         const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
-        auth.rateLimit(`resend:${authRateKey(request)}:${createHash("sha256").update(email).digest("hex")}`, 3, 60 * 60000);
+        await auth.rateLimit(`resend:${authRateKey(request)}:${createHash("sha256").update(email).digest("hex")}`, 3, 60 * 60000);
         assert(emailConfigured(), 503, "Email verification is temporarily unavailable. Please try again later.");
-        const verification = auth.issueEmailVerification(email);
+        const verification = await auth.issueEmailVerification(email);
         if (verification) {
           try { await sendVerificationEmail(verification); }
           catch { console.error("FiberBounty verification email could not be sent."); throw new AppError(503, "Email could not be sent. Please try again later."); }
@@ -211,7 +211,7 @@ export async function handle(request: Request): Promise<Response> {
         return json({ ok: true });
       }
       if (segments[1] === "register")
-        auth.rateLimit(`register:${authRateKey(request)}`, 10, 3600000);
+        await auth.rateLimit(`register:${authRateKey(request)}`, 10, 3600000);
       if (segments[1] === "register")
         assert(emailConfigured(), 503, "Email verification is temporarily unavailable. Please try again later.");
       const body = await jsonBody(request),
@@ -219,7 +219,7 @@ export async function handle(request: Request): Promise<Response> {
           ? auth.register(body)
           : auth.login(body));
       if (segments[1] === "register") {
-        const verification = auth.issueEmailVerification(user.email);
+        const verification = await auth.issueEmailVerification(user.email);
         assert(verification, 500, "Could not create verification link.");
         try {
           await sendVerificationEmail(verification);
@@ -229,42 +229,42 @@ export async function handle(request: Request): Promise<Response> {
         }
         return json({ verificationRequired: true }, 201);
       }
-      auth.destroySession(cookieToken(request));
+      await auth.destroySession(cookieToken(request));
       return json({ user }, 200, {
-        "Set-Cookie": auth.sessionCookie(auth.createSession(user.id)),
+        "Set-Cookie": auth.sessionCookie(await auth.createSession(user.id)),
       });
     }
     if (segments[0] === "tasks") {
       if (segments.length === 1 && method === "GET")
         return json({
-          tasks: service.listTasks(
+          tasks: await service.listTasks(
             url.searchParams.get("search") || "",
             url.searchParams.get("platform") || "",
           ),
         });
       if (segments.length === 2 && method === "GET")
-        return json({ task: service.getTask(segments[1]) });
-      const user = userFor(request);
+        return json({ task: await service.getTask(segments[1]) });
+      const user = await userFor(request);
       if (segments.length === 1 && method === "POST") {
-        auth.rateLimit(`tasks:${user.id}`, 30, 3600000);
+        await auth.rateLimit(`tasks:${user.id}`, 30, 3600000);
         return json(
-          { task: service.createTask(user, await jsonBody(request)) },
+          { task: await service.createTask(user, await jsonBody(request)) },
           201,
         );
       }
       if (segments.length === 2 && method === "PATCH")
         return json({
-          task: service.updateTask(user, segments[1], await jsonBody(request)),
+          task: await service.updateTask(user, segments[1], await jsonBody(request)),
         });
       if (
         segments.length === 3 &&
         segments[2] === "reports" &&
         method === "POST"
       ) {
-        auth.rateLimit(`report:${user.id}`, 30, 3600000);
+        await auth.rateLimit(`report:${user.id}`, 30, 3600000);
         const { body, evidence } = await reportBody(request);
         return json(
-          { report: service.submitReport(user, segments[1], body, evidence) },
+          { report: await service.submitReport(user, segments[1], body, evidence) },
           201,
         );
       }
@@ -274,30 +274,30 @@ export async function handle(request: Request): Promise<Response> {
       segments.length === 1 &&
       method === "GET"
     )
-      return json(service.dashboard(userFor(request)));
+      return json(await service.dashboard(await userFor(request)));
     if (segments.join("/") === "moderation/appeals" && method === "GET")
-      return json({ reports: service.pendingAppeals(userFor(request)) });
+      return json({ reports: await service.pendingAppeals(await userFor(request)) });
     if (segments[0] === "reports" && segments.length >= 2) {
-      const user = userFor(request),
+      const user = await userFor(request),
         id = segments[1];
       if (segments.length === 2 && method === "GET") {
-        const report = service.getReport(user, id);
-        return json({ report, task: service.getTask(report.taskId) });
+        const report = await service.getReport(user, id);
+        return json({ report, task: await service.getTask(report.taskId) });
       }
       if (segments.length === 3 && method === "POST") {
         const action = segments[2];
         if (action === "review")
           return json({
-            report: service.reviewReport(user, id, await jsonBody(request)),
+            report: await service.reviewReport(user, id, await jsonBody(request)),
           });
         if (action === "appeal") {
-          auth.rateLimit(`appeal:${user.id}`, 20, 3600000);
-          return json({ report: service.appealReport(user, id, await jsonBody(request)) });
+          await auth.rateLimit(`appeal:${user.id}`, 20, 3600000);
+          return json({ report: await service.appealReport(user, id, await jsonBody(request)) });
         }
         if (action === "resolve-appeal")
-          return json({ report: service.resolveAppeal(user, id, await jsonBody(request)) });
+          return json({ report: await service.resolveAppeal(user, id, await jsonBody(request)) });
         if (action === "invoice") {
-          auth.rateLimit(`invoice:${user.id}`, 30, 60000);
+          await auth.rateLimit(`invoice:${user.id}`, 30, 60000);
           return json({
             report: await service.attachInvoice(
               user,
@@ -307,21 +307,21 @@ export async function handle(request: Request): Promise<Response> {
           });
         }
         if (action === "pay") {
-          auth.rateLimit(`pay:${user.id}`, 30, 60000);
+          await auth.rateLimit(`pay:${user.id}`, 30, 60000);
           return json({ report: await service.payReport(user, id) });
         }
         if (action === "payment-status") {
-          auth.rateLimit(`status:${user.id}`, 60, 60000);
+          await auth.rateLimit(`status:${user.id}`, 60, 60000);
           return json({ report: await service.reconcilePayment(user, id) });
         }
       }
     }
     if (segments.join("/") === "fiber/status" && method === "GET") {
-      const user = userFor(request);
-      auth.rateLimit(`health:${user.id}`, 30, 60000);
+      const user = await userFor(request);
+      await auth.rateLimit(`health:${user.id}`, 30, 60000);
       return json({
         ...(await fiberHealth()),
-        payerAuthorized: auth.payerAuthorized(user.id),
+        payerAuthorized: await auth.payerAuthorized(user.id),
       });
     }
     if (
@@ -329,15 +329,16 @@ export async function handle(request: Request): Promise<Response> {
       segments.length === 2 &&
       method === "GET"
     ) {
-      const { bytes, type } = service.getEvidence(
-        userFor(request),
+      const { bytes, type } = await service.getEvidence(
+        await userFor(request),
         segments[1],
       );
-      return new Response(Buffer.from(bytes), {
+      const content = Buffer.from(bytes);
+      return new Response(content, {
         headers: {
           ...headers,
           "Content-Type": type,
-          "Content-Length": String(bytes.length),
+          "Content-Length": String(content.length),
           "Content-Disposition": 'inline; filename="screenshot"',
           "Content-Security-Policy": "default-src 'none'; sandbox",
         },

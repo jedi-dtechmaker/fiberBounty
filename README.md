@@ -45,6 +45,8 @@ Open **http://127.0.0.1:3001**. If `.env.local` is already present, keep your ex
 
 The app initializes an empty SQLite database at `data/fiberbounty.sqlite`. No account credentials or sample tasks are preinstalled.
 
+For Vercel, connect a Turso database and configure the environment variables described in [deployment](docs/deployment.md). Existing local data is not copied automatically.
+
 For local demonstrations, `npm run seed:demo` adds labeled fictional teams, testers, and bounties without changing existing records. Generated demo login credentials are saved to the ignored file `data/demo-credentials.txt`. The operator enables these synthetic accounts directly: their reserved `.invalid` emails are not verified. These bounties use a placeholder product URL and are not real testing requests or promises of payment. Do not seed a public deployment. The command refuses to run again if its demo accounts or credentials file already exist. To enable demo accounts created before email verification was added, run `npm run seed:enable-demo` locally.
 
 ## Connect real Fiber payments
@@ -89,7 +91,7 @@ To review appeals, an operator can authorize one existing verified account with 
 
 ## Stack and structure
 
-Next.js App Router, React, TypeScript, custom CSS, Lucide icons, and Node's built-in SQLite driver. Screenshots are private database blobs. The backend talks directly to Fiber over JSON-RPC.
+Next.js App Router, React, TypeScript, custom CSS, Lucide icons, and libSQL (local SQLite or hosted Turso). Screenshots are private database blobs. The backend talks directly to Fiber over JSON-RPC.
 
 ```text
 src/app/                  Landing page and application routes

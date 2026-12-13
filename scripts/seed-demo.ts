@@ -31,12 +31,14 @@ async function main() {
   const appUrl = new URL(process.env.APP_URL || "http://127.0.0.1:3001");
   if (!["127.0.0.1", "localhost"].includes(appUrl.hostname))
     throw new Error("Demo accounts can only be created for a local application.");
+  if (process.env.TURSO_DATABASE_URL && !process.env.TURSO_DATABASE_URL.startsWith("file:"))
+    throw new Error("Demo accounts require a local database.");
   const demoEmails = [
     ...teams.map((_, index) => `demo-team-${index + 1}@example.invalid`),
     ...testers.map((_, index) => `demo-tester-${index + 1}@example.invalid`),
   ];
   const findUser = db().prepare("SELECT id FROM users WHERE email=?");
-  if (demoEmails.some((email) => findUser.get(email)))
+  if ((await Promise.all(demoEmails.map((email) => findUser.get(email)))).some(Boolean))
     throw new Error("Demo accounts already exist; no changes were made.");
 
   mkdirSync(dirname(credentialsPath), { recursive: true, mode: 0o700 });
@@ -48,7 +50,7 @@ async function main() {
       const email = demoEmails[index];
       const password = randomBytes(18).toString("base64url");
       const user = await register({ name: `[DEMO] ${name}`, email, password, role: "TEAM" });
-      db().prepare("UPDATE users SET email_verified_at='LOCAL_DEMO' WHERE id=?").run(user.id);
+      await db().prepare("UPDATE users SET email_verified_at='LOCAL_DEMO' WHERE id=?").run(user.id);
       writeSync(credentials, `${email} ${password}\n`);
       teamUsers.push(user);
     }
@@ -56,11 +58,11 @@ async function main() {
       const email = demoEmails[teams.length + index];
       const password = randomBytes(18).toString("base64url");
       const user = await register({ name: `[DEMO] ${name}`, email, password, role: "TESTER" });
-      db().prepare("UPDATE users SET email_verified_at='LOCAL_DEMO' WHERE id=?").run(user.id);
+      await db().prepare("UPDATE users SET email_verified_at='LOCAL_DEMO' WHERE id=?").run(user.id);
       writeSync(credentials, `${email} ${password}\n`);
     }
     for (const [index, [title, productName, platform, reward]] of ideas.entries()) {
-      createTask(teamUsers[Math.floor(index / 4)], {
+      await createTask(teamUsers[Math.floor(index / 4)], {
         title: `[DEMO] ${title}`,
         productName: `[DEMO] ${productName}`,
         productUrl: "https://example.com/",

@@ -83,9 +83,9 @@ export function productUrl(value: unknown): string {
 }
 export function imageType(bytes: Uint8Array): string {
   assert(
-    bytes.length > 0 && bytes.length <= 5 * 1024 * 1024,
+    bytes.length > 0 && bytes.length <= 4 * 1024 * 1024,
     400,
-    "Screenshot must be no larger than 5 MiB.",
+    "Screenshot must be no larger than 4 MiB.",
   );
   const b = Buffer.from(bytes);
   if (

@@ -1,25 +1,18 @@
-import { DatabaseSync } from "node:sqlite";
+import { createClient, type Client, type Transaction, type InValue } from "@libsql/client";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
-let database: DatabaseSync | undefined;
-let databasePath: string | undefined;
-export function db(): DatabaseSync {
-  const path = process.env.DATABASE_PATH || "data/fiberbounty.sqlite";
-  if (database && databasePath === path) return database;
-  if (database) database.close();
-  if (path !== ":memory:")
-    mkdirSync(dirname(resolve(path)), { recursive: true, mode: 0o700 });
-  database = new DatabaseSync(path);
-  databasePath = path;
-  database.exec(`
-    PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
-    PRAGMA journal_mode = WAL;
+let client: Client | undefined;
+let clientKey: string | undefined;
+let initialized: Promise<void> | undefined;
+const transactionContext = new AsyncLocalStorage<Transaction>();
+
+const schema = `
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('TEAM','TESTER')),
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL, email_verified_at TEXT
     );
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), expires_at INTEGER NOT NULL
@@ -61,33 +54,86 @@ export function db(): DatabaseSync {
     CREATE INDEX IF NOT EXISTS reports_task ON reports(task_id);
     CREATE INDEX IF NOT EXISTS reports_author ON reports(author_id);
     CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
-  `);
-  const userColumns = database.prepare("PRAGMA table_info(users)").all() as { name: string }[];
-  if (!userColumns.some((column) => column.name === "email_verified_at"))
-    database.exec("ALTER TABLE users ADD COLUMN email_verified_at TEXT");
-  const attemptColumns = database
-    .prepare("PRAGMA table_info(payment_attempts)")
-    .all() as { name: string }[];
-  if (!attemptColumns.some((column) => column.name === "send_started_at"))
-    database.exec(
-      "ALTER TABLE payment_attempts ADD COLUMN send_started_at INTEGER",
-    );
-  return database;
+`;
+
+function getClient(): Client {
+  const url = process.env.TURSO_DATABASE_URL;
+  const token = process.env.TURSO_AUTH_TOKEN;
+  if (url && !token && !url.startsWith("file:")) throw new Error("TURSO_AUTH_TOKEN is required for the Turso database");
+  if (process.env.VERCEL && (!url || url.startsWith("file:"))) {
+    throw new Error("TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be configured with a remote database on Vercel");
+  }
+  const path = process.env.DATABASE_PATH || "data/fiberbounty.sqlite";
+  const effectiveUrl = url || (path === ":memory:" ? "file::memory:" : `file:${resolve(path)}`);
+  const key = `${effectiveUrl}\0${token || ""}`;
+  if (client && clientKey === key) return client;
+  if (client) client.close();
+  if (!url && path !== ":memory:") mkdirSync(dirname(resolve(path)), { recursive: true, mode: 0o700 });
+  client = createClient({ url: effectiveUrl, authToken: token });
+  clientKey = key;
+  initialized = undefined;
+  return client;
 }
-export function transaction<T>(fn: () => T): T {
-  const database = db();
-  database.exec("BEGIN IMMEDIATE");
+
+async function ready(): Promise<Client> {
+  const current = getClient();
+  if (!initialized) initialized = (async () => {
+    await current.executeMultiple(schema);
+    // Existing local databases may predate these columns. New databases include them above.
+    for (const [table, column, definition] of [
+      ["users", "email_verified_at", "TEXT"],
+      ["payment_attempts", "send_started_at", "INTEGER"],
+    ]) {
+      const result = await current.execute(`PRAGMA table_info(${table})`);
+      if (!result.rows.some((row) => row.name === column)) {
+        try { await current.execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`); }
+        catch (error) {
+          // Another server instance may have added the same column concurrently.
+          const refreshed = await current.execute(`PRAGMA table_info(${table})`);
+          if (!refreshed.rows.some((row) => row.name === column)) throw error;
+        }
+      }
+    }
+  })().catch((error) => { initialized = undefined; throw error; });
+  await initialized;
+  return current;
+}
+
+export function db() {
+  return {
+    prepare(sql: string) {
+      async function execute(args: InValue[]) {
+        const current = await ready();
+        return (transactionContext.getStore() || current).execute({ sql, args });
+      }
+      return {
+        async get(...args: InValue[]) { return (await execute(args)).rows[0]; },
+        async all(...args: InValue[]) { return (await execute(args)).rows; },
+        async run(...args: InValue[]) { const result = await execute(args); return { changes: result.rowsAffected, lastInsertRowid: result.lastInsertRowid }; },
+      };
+    },
+  };
+}
+
+export async function transaction<T>(fn: () => Promise<T>): Promise<T> {
+  if (transactionContext.getStore()) throw new Error("Nested transactions are not supported");
+  const current = await ready();
+  const tx = await current.transaction("write");
   try {
-    const value = fn();
-    database.exec("COMMIT");
-    return value;
+    const result = await transactionContext.run(tx, fn);
+    await tx.commit();
+    return result;
   } catch (error) {
-    database.exec("ROLLBACK");
+    await tx.rollback();
     throw error;
+  } finally {
+    tx.close();
   }
 }
+
 export function closeDb() {
-  database?.close();
-  database = undefined;
-  databasePath = undefined;
+  client?.close();
+  client = undefined;
+  clientKey = undefined;
+  initialized = undefined;
 }

@@ -1,12 +1,13 @@
 import { authorizePayer } from "../src/lib/auth";
 import { closeDb } from "../src/lib/db";
+async function main() {
 const email = process.argv[2];
 if (!email || process.argv.length !== 3) {
   console.error("Usage: npm run fiber:authorize -- team@example.com");
   process.exitCode = 1;
 } else {
   try {
-    const user = authorizePayer(email);
+    const user = await authorizePayer(email);
     console.log(
       `Authorized ${user.name} (${user.email}) to use the configured Fiber payer node.`,
     );
@@ -20,3 +21,6 @@ if (!email || process.argv.length !== 3) {
     closeDb();
   }
 }
+
+}
+void main();

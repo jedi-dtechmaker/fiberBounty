@@ -1,7 +1,7 @@
 import test, { beforeEach, after, mock } from "node:test";
 import assert from "node:assert/strict";
 import nodemailer from "nodemailer";
-import { db, closeDb } from "../src/lib/db";
+import { db, closeDb, transaction } from "../src/lib/db";
 import * as auth from "../src/lib/auth";
 import * as service from "../src/lib/service";
 import { handle } from "../src/lib/http";
@@ -39,9 +39,9 @@ test("public team profiles expose only explicitly shared wallet addresses", asyn
   const { team, tester } = await users();
   const address = "ckt1qrfrwcdnvssswdwpn3s9v8fp87emat306ctjwsm3nmlkjg8qyza2cqgqqx0r8ye9e2hqd7sc9wpxxvlul6ynzltyvqftele3";
   const profile = async () => (await handle(new Request(`http://localhost:3001/api/profiles/${team.id}`))).json();
-  const update = (user: User, value: unknown) => handle(new Request("http://localhost:3001/api/wallet", {
+  const update = async (user: User, value: unknown) => handle(new Request("http://localhost:3001/api/wallet", {
     method: "POST",
-    headers: { Origin: "http://localhost:3001", "Content-Type": "application/json", Cookie: `${auth.COOKIE}=${auth.createSession(user.id)}` },
+    headers: { Origin: "http://localhost:3001", "Content-Type": "application/json", Cookie: `${auth.COOKIE}=${(await auth.createSession(user.id))}` },
     body: JSON.stringify({ address: value }),
   }));
   assert.equal((await profile()).profile.walletAddress, null);
@@ -74,7 +74,7 @@ async function users() {
     password: "yet another password",
     role: "TEAM",
   });
-  db().prepare("UPDATE users SET email_verified_at=? WHERE id IN (?,?,?)").run(new Date().toISOString(), team.id, tester.id, outsider.id);
+  (await db().prepare("UPDATE users SET email_verified_at=? WHERE id IN (?,?,?)").run(new Date().toISOString(), team.id, tester.id, outsider.id));
   return { team, tester, outsider };
 }
 function gateway(
@@ -109,12 +109,12 @@ function gateway(
       _invoice: string,
       expectedHash: string,
       expectedAmountAtomic: string,
-      beforeSubmit?: () => void,
+      beforeSubmit?: () => void | Promise<void>,
     ) {
       assert.equal(expectedHash, hash);
       assert.equal(expectedAmountAtomic, "125000000");
       if (options.preflight) await options.preflight();
-      beforeSubmit?.();
+      await beforeSubmit?.();
       return options.send
         ? options.send()
         : { paymentHash: hash, status: "PAID" as const, feeAtomic: "10" };
@@ -126,13 +126,13 @@ function gateway(
     },
   };
 }
-function accepted(team: User, tester: User, maxAccepted = 2) {
-  const task = service.createTask(team, { ...taskInput, maxAccepted });
-  const report = service.submitReport(tester, task.id, reportInput);
-  service.reviewReport(team, report.id, {
+async function accepted(team: User, tester: User, maxAccepted = 2) {
+  const task = (await service.createTask(team, { ...taskInput, maxAccepted }));
+  const report = (await service.submitReport(tester, task.id, reportInput));
+  (await service.reviewReport(team, report.id, {
     decision: "ACCEPTED",
     feedback: "Confirmed on the supplied device. Thank you.",
-  });
+  }));
   return { task, report };
 }
 function isStatus(status: number) {
@@ -142,54 +142,54 @@ function isStatus(status: number) {
 
 test("verification links expire, replace older links, and require the signup password", async () => {
   const user = await auth.register({ name: "New Tester", email: "new@example.com", password: "a secure password", role: "TESTER" });
-  const session = auth.createSession(user.id);
-  assert.equal(auth.userForSession(session), null);
-  const first = auth.issueEmailVerification(user.email)!;
-  const second = auth.issueEmailVerification(user.email)!;
-  const stored = db().prepare("SELECT token_hash FROM email_verification_tokens WHERE user_id=?").get(user.id) as { token_hash: string };
+  const session = (await auth.createSession(user.id));
+  assert.equal((await auth.userForSession(session)), null);
+  const first = (await auth.issueEmailVerification(user.email))!;
+  const second = (await auth.issueEmailVerification(user.email))!;
+  const stored = (await db().prepare("SELECT token_hash FROM email_verification_tokens WHERE user_id=?").get(user.id)) as unknown as { token_hash: string };
   assert.notEqual(stored.token_hash, second.token);
   await assert.rejects(auth.verifyEmail({ token: first.token, password: "a secure password" }), isStatus(400));
-  db().prepare("UPDATE email_verification_tokens SET expires_at=? WHERE user_id=?").run(Date.now() - 1, user.id);
+  (await db().prepare("UPDATE email_verification_tokens SET expires_at=? WHERE user_id=?").run(Date.now() - 1, user.id));
   await assert.rejects(auth.verifyEmail({ token: second.token, password: "a secure password" }), isStatus(400));
-  const third = auth.issueEmailVerification(user.email)!;
+  const third = (await auth.issueEmailVerification(user.email))!;
   await assert.rejects(auth.verifyEmail({ token: third.token, password: "wrong password" }), isStatus(400));
   await auth.verifyEmail({ token: third.token, password: "a secure password" });
-  assert.equal(auth.userForSession(session), null);
+  assert.equal((await auth.userForSession(session)), null);
   assert.equal((await auth.login({ email: user.email, password: "a secure password" })).id, user.id);
-  assert.equal(auth.issueEmailVerification(user.email), null);
+  assert.equal((await auth.issueEmailVerification(user.email)), null);
   await assert.rejects(auth.verifyEmail({ token: third.token, password: "a secure password" }), isStatus(400));
 });
 
 test("independent appeal review respects privacy and never exceeds reward slots", async () => {
   const { team, tester, outsider } = await users();
   const otherTester = await auth.register({ name: "Second Tester", email: "second@example.com", password: "another secure password", role: "TESTER" });
-  const task = service.createTask(team, { ...taskInput, maxAccepted: 1 });
-  const disputed = service.submitReport(tester, task.id, reportInput);
-  const other = service.submitReport(otherTester, task.id, reportInput);
-  service.reviewReport(team, disputed.id, { decision: "REJECTED", feedback: "Outside the task scope." });
-  assert.throws(() => service.appealReport(otherTester, disputed.id, { reason: "This should not be allowed." }), isStatus(404));
-  service.appealReport(tester, disputed.id, { reason: "The issue is within the stated task scope." });
-  assert.throws(() => service.pendingAppeals(outsider), isStatus(403));
-  auth.authorizeModerator(outsider.email);
-  assert.equal(service.pendingAppeals(outsider).length, 1);
-  assert.equal(service.getReport(outsider, disputed.id).appeal?.status, "PENDING");
-  service.reviewReport(team, other.id, { decision: "ACCEPTED", feedback: "Confirmed issue in scope." });
-  const result = service.resolveAppeal(outsider, disputed.id, { decision: "VALID", resolution: "The finding is valid, but the slot is already used." });
+  const task = (await service.createTask(team, { ...taskInput, maxAccepted: 1 }));
+  const disputed = (await service.submitReport(tester, task.id, reportInput));
+  const other = (await service.submitReport(otherTester, task.id, reportInput));
+  (await service.reviewReport(team, disputed.id, { decision: "REJECTED", feedback: "Outside the task scope." }));
+  await assert.rejects(() => service.appealReport(otherTester, disputed.id, { reason: "This should not be allowed." }), isStatus(404));
+  (await service.appealReport(tester, disputed.id, { reason: "The issue is within the stated task scope." }));
+  await assert.rejects(() => service.pendingAppeals(outsider), isStatus(403));
+  (await auth.authorizeModerator(outsider.email));
+  assert.equal((await service.pendingAppeals(outsider)).length, 1);
+  assert.equal((await service.getReport(outsider, disputed.id)).appeal?.status, "PENDING");
+  (await service.reviewReport(team, other.id, { decision: "ACCEPTED", feedback: "Confirmed issue in scope." }));
+  const result = (await service.resolveAppeal(outsider, disputed.id, { decision: "VALID", resolution: "The finding is valid, but the slot is already used." }));
   assert.equal(result.appeal?.status, "VALID_NO_SLOT");
   assert.equal(result.status, "REJECTED");
   assert.equal(result.paymentStatus, "NONE");
-  assert.equal(service.getTask(task.id).acceptedCount, 1);
-  assert.throws(() => service.resolveAppeal(outsider, disputed.id, { decision: "VALID", resolution: "Attempt a second decision." }), isStatus(409));
+  assert.equal((await service.getTask(task.id)).acceptedCount, 1);
+  await assert.rejects(() => service.resolveAppeal(outsider, disputed.id, { decision: "VALID", resolution: "Attempt a second decision." }), isStatus(409));
 
-  const secondTask = service.createTask(team, { ...taskInput, maxAccepted: 1 });
-  const secondReport = service.submitReport(tester, secondTask.id, reportInput);
-  service.reviewReport(team, secondReport.id, { decision: "REJECTED", feedback: "Not reproduced here." });
-  service.appealReport(tester, secondReport.id, { reason: "The supplied steps reproduce the issue." });
-  auth.authorizeModerator(team.email);
-  assert.equal(service.pendingAppeals(team).length, 0);
-  assert.throws(() => service.resolveAppeal(team, secondReport.id, { decision: "VALID", resolution: "Should not be able to moderate own bounty." }), isStatus(403));
-  auth.authorizeModerator(outsider.email);
-  const accepted = service.resolveAppeal(outsider, secondReport.id, { decision: "VALID", resolution: "Reproduced against the listed scope." });
+  const secondTask = (await service.createTask(team, { ...taskInput, maxAccepted: 1 }));
+  const secondReport = (await service.submitReport(tester, secondTask.id, reportInput));
+  (await service.reviewReport(team, secondReport.id, { decision: "REJECTED", feedback: "Not reproduced here." }));
+  (await service.appealReport(tester, secondReport.id, { reason: "The supplied steps reproduce the issue." }));
+  (await auth.authorizeModerator(team.email));
+  assert.equal((await service.pendingAppeals(team)).length, 0);
+  await assert.rejects(() => service.resolveAppeal(team, secondReport.id, { decision: "VALID", resolution: "Should not be able to moderate own bounty." }), isStatus(403));
+  (await auth.authorizeModerator(outsider.email));
+  const accepted = (await service.resolveAppeal(outsider, secondReport.id, { decision: "VALID", resolution: "Reproduced against the listed scope." }));
   assert.equal(accepted.appeal?.status, "ACCEPTED");
   assert.equal(accepted.status, "ACCEPTED");
   assert.equal(accepted.paymentStatus, "NONE");
@@ -197,9 +197,9 @@ test("independent appeal review respects privacy and never exceeds reward slots"
 
 test("password hashes, sessions, and explicit payer authorization are isolated", async () => {
   const { team, outsider } = await users();
-  const stored = db()
+  const stored = (await db()
     .prepare("SELECT password_hash FROM users WHERE id=?")
-    .get(team.id) as { password_hash: string };
+    .get(team.id)) as unknown as { password_hash: string };
   assert.ok(!stored.password_hash.includes("secure password"));
   assert.equal(team.payerAuthorized, false);
   assert.equal(
@@ -215,33 +215,33 @@ test("password hashes, sessions, and explicit payer authorization are isolated",
     auth.login({ email: team.email, password: "wrong password" }),
     isStatus(401),
   );
-  const token = auth.createSession(team.id);
-  assert.equal(auth.userForSession(token)?.id, team.id);
-  assert.equal(auth.userForSession("fabricated"), null);
-  auth.authorizePayer(team.email);
-  assert.equal(auth.userForSession(token)?.payerAuthorized, true);
-  auth.authorizePayer(outsider.email);
-  assert.equal(auth.userForSession(token)?.payerAuthorized, false);
-  assert.equal(auth.payerAuthorized(outsider.id), true);
-  auth.destroySession(token);
-  assert.equal(auth.userForSession(token), null);
+  const token = (await auth.createSession(team.id));
+  assert.equal((await auth.userForSession(token))?.id, team.id);
+  assert.equal((await auth.userForSession("fabricated")), null);
+  (await auth.authorizePayer(team.email));
+  assert.equal((await auth.userForSession(token))?.payerAuthorized, true);
+  (await auth.authorizePayer(outsider.email));
+  assert.equal((await auth.userForSession(token))?.payerAuthorized, false);
+  assert.equal((await auth.payerAuthorized(outsider.id)), true);
+  (await auth.destroySession(token));
+  assert.equal((await auth.userForSession(token)), null);
 });
 
 test("reports and evidence are private to author and task owner", async () => {
   const { team, tester, outsider } = await users();
-  const task = service.createTask(team, taskInput);
+  const task = (await service.createTask(team, taskInput));
   // Minimal PNG header is sufficient for storage magic validation; images are never executed.
   const png = Buffer.alloc(24);
   Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png);
   png.write("IHDR", 12);
   png.writeUInt32BE(1, 16);
   png.writeUInt32BE(1, 20);
-  const report = service.submitReport(tester, task.id, reportInput, png);
-  assert.equal(service.getReport(team, report.id).authorId, tester.id);
-  assert.equal(service.getEvidence(tester, report.id).type, "image/png");
-  assert.throws(() => service.getReport(outsider, report.id), isStatus(404));
-  assert.throws(() => service.getEvidence(outsider, report.id), isStatus(404));
-  assert.throws(
+  const report = (await service.submitReport(tester, task.id, reportInput, png));
+  assert.equal((await service.getReport(team, report.id)).authorId, tester.id);
+  assert.equal((await service.getEvidence(tester, report.id)).type, "image/png");
+  await assert.rejects(() => service.getReport(outsider, report.id), isStatus(404));
+  await assert.rejects(() => service.getEvidence(outsider, report.id), isStatus(404));
+  await assert.rejects(
     () =>
       service.reviewReport(tester, report.id, {
         decision: "ACCEPTED",
@@ -249,8 +249,8 @@ test("reports and evidence are private to author and task owner", async () => {
       }),
     isStatus(403),
   );
-  assert.throws(() => service.createTask(tester, taskInput), isStatus(403));
-  assert.throws(
+  await assert.rejects(() => service.createTask(tester, taskInput), isStatus(403));
+  await assert.rejects(
     () => service.submitReport(team, task.id, reportInput),
     isStatus(403),
   );
@@ -258,17 +258,17 @@ test("reports and evidence are private to author and task owner", async () => {
 
 test("reward slots cannot be overbooked and reviews are final", async () => {
   const { team, tester } = await users();
-  const task = service.createTask(team, { ...taskInput, maxAccepted: 1 });
-  const first = service.submitReport(tester, task.id, reportInput),
-    second = service.submitReport(tester, task.id, {
+  const task = (await service.createTask(team, { ...taskInput, maxAccepted: 1 }));
+  const first = (await service.submitReport(tester, task.id, reportInput)),
+    second = (await service.submitReport(tester, task.id, {
       ...reportInput,
       title: "Second reproducible issue",
-    });
-  service.reviewReport(team, first.id, {
+    }));
+  (await service.reviewReport(team, first.id, {
     decision: "ACCEPTED",
     feedback: "Reproduced, thank you.",
-  });
-  assert.throws(
+  }));
+  await assert.rejects(
     () =>
       service.reviewReport(team, second.id, {
         decision: "ACCEPTED",
@@ -276,7 +276,7 @@ test("reward slots cannot be overbooked and reviews are final", async () => {
       }),
     isStatus(409),
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       service.reviewReport(team, first.id, {
         decision: "REJECTED",
@@ -284,9 +284,9 @@ test("reward slots cannot be overbooked and reviews are final", async () => {
       }),
     isStatus(409),
   );
-  assert.equal(service.getTask(task.id).acceptedCount, 1);
-  assert.equal(service.getReport(tester, second.id).status, "SUBMITTED");
-  assert.throws(
+  assert.equal((await service.getTask(task.id)).acceptedCount, 1);
+  assert.equal((await service.getReport(tester, second.id)).status, "SUBMITTED");
+  await assert.rejects(
     () => service.submitReport(tester, task.id, reportInput),
     isStatus(409),
   );
@@ -294,7 +294,7 @@ test("reward slots cannot be overbooked and reviews are final", async () => {
 
 test("the payer must own the task and be explicitly authorized", async () => {
   const { team, tester, outsider } = await users();
-  const { report } = accepted(team, tester);
+  const { report } = (await accepted(team, tester));
   await service.attachInvoice(
     tester,
     report.id,
@@ -305,22 +305,22 @@ test("the payer must own the task and be explicitly authorized", async () => {
     service.payReport(team, report.id, gateway()),
     isStatus(403),
   );
-  auth.authorizePayer(outsider.email);
+  (await auth.authorizePayer(outsider.email));
   await assert.rejects(
     service.payReport(outsider, report.id, gateway()),
     isStatus(404),
   );
-  auth.authorizePayer(team.email);
+  (await auth.authorizePayer(team.email));
   const paid = await service.payReport(team, report.id, gateway());
   assert.equal(paid.paymentStatus, "PAID");
   assert.equal(paid.fee, "0.0000001");
   assert.ok(paid.paidAt);
-  assert.equal(service.dashboard(tester).stats.totalPaid, "1.25");
+  assert.equal((await service.dashboard(tester)).stats.totalPaid, "1.25");
 });
 
 test("invoice amount, expiration, author and historical payment hash uniqueness are enforced", async () => {
   const { team, tester } = await users();
-  const { task, report } = accepted(team, tester);
+  const { task, report } = (await accepted(team, tester));
   await assert.rejects(
     service.attachInvoice(
       team,
@@ -360,11 +360,11 @@ test("invoice amount, expiration, author and historical payment hash uniqueness 
     { invoice: "testnet-invoice-two" },
     gateway({ hash: "0x" + "cd".repeat(32) }),
   );
-  const second = service.submitReport(tester, task.id, reportInput);
-  service.reviewReport(team, second.id, {
+  const second = (await service.submitReport(tester, task.id, reportInput));
+  (await service.reviewReport(team, second.id, {
     decision: "ACCEPTED",
     feedback: "Confirmed separately.",
-  });
+  }));
   await assert.rejects(
     service.attachInvoice(
       tester,
@@ -374,22 +374,25 @@ test("invoice amount, expiration, author and historical payment hash uniqueness 
     ),
     isStatus(409),
   );
-  assert.equal(service.getReport(tester, second.id).paymentStatus, "NONE");
+  assert.equal((await service.getReport(tester, second.id)).paymentStatus, "NONE");
 });
 
 test("concurrent pay requests reserve one attempt before sending", async () => {
   const { team, tester } = await users();
-  auth.authorizePayer(team.email);
-  const { report } = accepted(team, tester);
+  (await auth.authorizePayer(team.email));
+  const { report } = (await accepted(team, tester));
   let resolveSend!: (value: {
       paymentHash: string;
       status: "PAID";
       feeAtomic: string;
     }) => void,
     sends = 0;
+  let signalSend!: () => void;
+  const sendStarted = new Promise<void>((resolve) => { signalSend = resolve; });
   const gw = gateway({
     send: () => {
       sends++;
+      signalSend();
       return new Promise((resolve) => {
         resolveSend = resolve;
       });
@@ -402,6 +405,7 @@ test("concurrent pay requests reserve one attempt before sending", async () => {
     gw,
   );
   const first = service.payReport(team, report.id, gw);
+  await sendStarted;
   const second = await service.payReport(team, report.id, gw);
   assert.equal(second.paymentStatus, "PENDING");
   assert.equal(sends, 1);
@@ -426,8 +430,8 @@ test("concurrent pay requests reserve one attempt before sending", async () => {
 
 test("a lost send response stays pending and reconciles without a second send", async () => {
   const { team, tester } = await users();
-  auth.authorizePayer(team.email);
-  const { report } = accepted(team, tester);
+  (await auth.authorizePayer(team.email));
+  const { report } = (await accepted(team, tester));
   let sends = 0;
   const gw = gateway({
     send: async () => {
@@ -463,8 +467,8 @@ test("a lost send response stays pending and reconciles without a second send", 
 
 test("definitive failed payment requires a fresh unique invoice", async () => {
   const { team, tester } = await users();
-  auth.authorizePayer(team.email);
-  const { report } = accepted(team, tester);
+  (await auth.authorizePayer(team.email));
+  const { report } = (await accepted(team, tester));
   const gw = gateway({
     send: async () => ({
       paymentHash: "0x" + "ab".repeat(32),
@@ -512,8 +516,8 @@ test("definitive failed payment requires a fresh unique invoice", async () => {
 
 test("wrong response hash is ambiguous and must never mark a report paid", async () => {
   const { team, tester } = await users();
-  auth.authorizePayer(team.email);
-  const { report } = accepted(team, tester);
+  (await auth.authorizePayer(team.email));
+  const { report } = (await accepted(team, tester));
   const gw = gateway({
     send: async () => ({
       paymentHash: "different-hash",
@@ -531,7 +535,7 @@ test("wrong response hash is ambiguous and must never mark a report paid", async
     (await service.payReport(team, report.id, gw)).paymentStatus,
     "PENDING",
   );
-  assert.equal(service.dashboard(team).stats.totalPaid, "0");
+  assert.equal((await service.dashboard(team)).stats.totalPaid, "0");
 });
 
 test("HTTP mutations enforce same origin and sessions; uploads cannot be SVG/HTML", async () => {
@@ -625,26 +629,29 @@ test("HTTP mutations enforce same origin and sessions; uploads cannot be SVG/HTM
 
 test("rate limits are persisted and expired sessions are rejected", async () => {
   const { team } = await users();
-  auth.rateLimit("test-limit", 2, 60000);
-  auth.rateLimit("test-limit", 2, 60000);
-  assert.throws(() => auth.rateLimit("test-limit", 2, 60000), isStatus(429));
-  const token = auth.createSession(team.id);
-  db()
+  (await auth.rateLimit("test-limit", 2, 60000));
+  (await auth.rateLimit("test-limit", 2, 60000));
+  await assert.rejects(() => auth.rateLimit("test-limit", 2, 60000), isStatus(429));
+  const token = (await auth.createSession(team.id));
+  (await db()
     .prepare("UPDATE sessions SET expires_at=?")
-    .run(Date.now() - 1);
-  assert.equal(auth.userForSession(token), null);
+    .run(Date.now() - 1));
+  assert.equal((await auth.userForSession(token)), null);
 });
 
 test("concurrent refresh cannot adopt historical payment success during preflight", async () => {
   const { team, tester } = await users();
-  auth.authorizePayer(team.email);
-  const { report } = accepted(team, tester);
+  (await auth.authorizePayer(team.email));
+  const { report } = (await accepted(team, tester));
   let release!: () => void,
     queries = 0;
+  let signalPreflight!: () => void;
+  const preflightStarted = new Promise<void>((resolve) => { signalPreflight = resolve; });
   const gw = gateway({
     preflight: () =>
       new Promise((resolve) => {
         release = resolve;
+        signalPreflight();
       }),
     get: async () => {
       queries++;
@@ -662,6 +669,7 @@ test("concurrent refresh cannot adopt historical payment success during prefligh
     gw,
   );
   const pay = service.payReport(team, report.id, gw);
+  await preflightStarted;
   assert.equal(
     (await service.reconcilePayment(tester, report.id, gw)).paymentStatus,
     "PENDING",
@@ -678,7 +686,7 @@ test("password leading and trailing whitespace are preserved", async () => {
     password: "  my long password  ",
     role: "TESTER",
   });
-  db().prepare("UPDATE users SET email_verified_at=? WHERE email=?").run(new Date().toISOString(), "spaces@example.com");
+  (await db().prepare("UPDATE users SET email_verified_at=? WHERE email=?").run(new Date().toISOString(), "spaces@example.com"));
   await auth.login({
     email: "spaces@example.com",
     password: "  my long password  ",
@@ -691,8 +699,8 @@ test("password leading and trailing whitespace are preserved", async () => {
 
 test("a proven preflight failure returns to ready without permitting historical reconciliation", async () => {
   const { team, tester } = await users();
-  auth.authorizePayer(team.email);
-  const { report } = accepted(team, tester);
+  (await auth.authorizePayer(team.email));
+  const { report } = (await accepted(team, tester));
   let queries = 0;
   const gw = gateway({
     preflight: async () => {
@@ -721,5 +729,14 @@ test("a proven preflight failure returns to ready without permitting historical 
     "READY",
   );
   assert.equal(queries, 0);
-  assert.equal(service.dashboard(team).stats.totalPaid, "0");
+  assert.equal((await service.dashboard(team)).stats.totalPaid, "0");
+});
+
+
+test("failed database transactions roll back all writes", async () => {
+  await assert.rejects(transaction(async () => {
+    await db().prepare("INSERT INTO settings(key,value) VALUES(?,?)").run("rollback-test", "first");
+    await db().prepare("INSERT INTO settings(key,value) VALUES(?,?)").run("rollback-test", "duplicate");
+  }));
+  assert.equal(await db().prepare("SELECT value FROM settings WHERE key=?").get("rollback-test"), undefined);
 });

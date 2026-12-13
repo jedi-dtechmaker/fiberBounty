@@ -376,7 +376,7 @@ export async function sendPayment(
   invoice: string,
   expectedHash: string,
   expectedAmountAtomic: string,
-  beforeSubmit?: () => void,
+  beforeSubmit?: () => void | Promise<void>,
 ): Promise<FiberPayment> {
   let params: JsonRecord;
   let expectedPaymentHash: string;
@@ -414,7 +414,7 @@ export async function sendPayment(
     };
     // The caller persists this boundary before get_payment may reconcile the attempt.
     try {
-      beforeSubmit?.();
+      await beforeSubmit?.();
     } catch {
       throw new Error(
         "Payment could not be prepared. No payout was submitted.",

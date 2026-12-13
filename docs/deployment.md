@@ -1,6 +1,6 @@
 # Run and deploy FiberBounty
 
-Use Node.js 24 or later. This release uses SQLite, including private screenshot evidence in the database, and needs a persistent disk. Run one application instance. It is not configured for ephemeral serverless storage or horizontal scaling.
+Use Node.js 24 or later. The application uses libSQL: local SQLite for development and a hosted Turso database for Vercel. Screenshots are stored as private database blobs.
 
 ## Local development
 
@@ -26,7 +26,7 @@ Explicitly bind the payer to one existing team account:
 npm run fiber:authorize -- your-team@example.com
 ```
 
-This command replaces any prior payer authorization. It uses the same `DATABASE_PATH` as the app and must run on the server. Registration alone never permits spending from the node. This first release supports one operator-managed payer; it does not provide separate funded wallets for every team.
+This command replaces any prior payer authorization. It must use the same database configuration as the app: `DATABASE_PATH` locally, or `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` for Turso. Run it only in a trusted operator environment. Registration alone never permits spending from the node. This first release supports one operator-managed payer; it does not provide separate funded wallets for every team.
 
 A tester creates an invoice on their own testnet node for the exact reward and attaches it to an accepted report. For a local receiving node, the included helper is:
 
@@ -38,7 +38,15 @@ npm run fiber:invoice -- --amount 1 --description "FiberBounty reward"
 
 The team presses the payment button explicitly. The app stores the attempted payment before submitting and checks the node's payment state. Review approval alone does not count as payment. An uncertain response must be reconciled rather than blindly retried.
 
-## Production host
+## Vercel and Turso
+
+1. Connect a Turso database to the Vercel project. Verify `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` are present in the environment for the deployment. The database URL takes precedence over `DATABASE_PATH`. Keep the token secret.
+2. Set `APP_URL` to the exact public HTTPS origin, without a trailing slash. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_FROM` for verification emails. Redeploy after changing environment variables. Since `APP_URL` is one fixed origin, set it appropriately for the environment being tested.
+3. Set `FIBER_RPC_URL` to a securely reachable payer node if payouts are needed. `127.0.0.1` on Vercel refers to the Vercel runtime, not your computer. Do not expose an unprotected Fiber RPC endpoint. Set `FIBER_RPC_TOKEN` if your gateway requires it.
+4. The app creates its tables on first use. Existing local SQLite accounts, tasks, reports, and evidence are not imported automatically. Back up and migrate them separately if needed.
+5. To authorize a payer or moderator, run the corresponding operator command from a trusted machine with the same Turso URL and token in its environment. These commands modify the shared database.
+
+## Other production hosts
 
 Build and run behind an HTTPS reverse proxy:
 
@@ -48,7 +56,7 @@ npm run build
 npm start
 ```
 
-Set `APP_URL` to the public HTTPS origin and restart. Secure cookies are enabled for HTTPS. Keep the server's SQLite database on a persistent volume and back it up using SQLite-aware tooling (including WAL state). Protect server access: local operator authorization can control the payer's funds.
+Set `APP_URL` to the public HTTPS origin and restart. Secure cookies are enabled for HTTPS. If using a local SQLite database, keep it on a persistent volume and back it up using SQLite-aware tooling (including WAL state); use Turso for multiple or ephemeral instances. Protect server access: local operator authorization can control the payer's funds.
 
 The supplied Dockerfile and Compose file are an optional deployment starting point. With Compose, `docker compose exec web npm run fiber:authorize -- your-team@example.com` uses the container's persistent database. Change the node URLs to addresses reachable from the container; its `127.0.0.1` is not the host's loopback. Keep Fiber RPC private. Do not expose it publicly to make browser payments work.
 

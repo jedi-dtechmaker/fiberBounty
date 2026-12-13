@@ -254,16 +254,16 @@ export default function TaskDetail() {
                         accept="image/png,image/jpeg,image/webp"
                         onChange={(e) => {
                           const file = e.target.files?.[0];
-                          if (file && file.size > 5 * 1024 * 1024) {
+                          if (file && file.size > 4 * 1024 * 1024) {
                             e.target.value = "";
                             setSubmitError(
-                              "Please choose a screenshot smaller than 5 MiB.",
+                              "Please choose a screenshot smaller than 4 MiB.",
                             );
                           } else setSubmitError(null);
                         }}
                       />
                       <small>
-                        PNG, JPEG, or WebP · up to 5 MiB. Remove personal data
+                        PNG, JPEG, or WebP · up to 4 MiB. Remove personal data
                         or credentials from your screenshot.
                       </small>
                     </div>

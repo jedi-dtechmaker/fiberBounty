@@ -17,6 +17,7 @@ async function main() {
     throw new Error(
       "Live verification is restricted to your local application.",
     );
+  if (process.env.TURSO_DATABASE_URL) throw new Error("Unset TURSO_DATABASE_URL to use the isolated verification database.");
   const databasePath = process.env.DATABASE_PATH;
   if (!databasePath || databasePath === ":memory:") throw new Error("Set DATABASE_PATH to an isolated verification database.");
   const absoluteDatabasePath = resolve(databasePath);
@@ -57,7 +58,7 @@ async function main() {
   for (const actor of ["team", "tester", "stranger"] as Actor[]) {
     const email = actor === "team" ? teamEmail : `verification-${actor}-${suffix}@example.test`;
     const user = await auth.register({ name: `Verification ${actor}`, email, password, role: actor === "team" ? "TEAM" : "TESTER" });
-    db().prepare("UPDATE users SET email_verified_at=? WHERE id=?").run(new Date().toISOString(), user.id);
+    await db().prepare("UPDATE users SET email_verified_at=? WHERE id=?").run(new Date().toISOString(), user.id);
     await api(actor, "/api/auth/login", { email, password });
   }
   closeDb();
