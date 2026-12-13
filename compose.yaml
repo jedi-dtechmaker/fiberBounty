@@ -1,0 +1,14 @@
+services:
+  web:
+    build: .
+    ports:
+      - "127.0.0.1:3001:3001"
+    env_file: .env.local
+    environment:
+      DATABASE_PATH: /app/data/fiberbounty.sqlite
+      NODE_ENV: production
+    volumes:
+      - fiberbounty-data:/app/data
+    restart: unless-stopped
+volumes:
+  fiberbounty-data:
