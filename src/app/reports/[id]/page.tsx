@@ -75,6 +75,7 @@ function ReportContent() {
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState("");
   const [invoice, setInvoice] = useState("");
+  const [payoutAddress, setPayoutAddress] = useState("");
   const [appealReason, setAppealReason] = useState("");
   const [resolution, setResolution] = useState("");
   useEffect(() => {
@@ -518,6 +519,33 @@ function ReportContent() {
                     <p>
                       Uses the experimental <a href="https://github.com/HappySonnyDev/fiber-WebLn" target="_blank" rel="noreferrer">Fiber WebLN</a> browser extension and your own testnet receiving channel with inbound liquidity. Keep your receiving node online until paid. JoyID alone cannot create a Fiber invoice.
                     </p>
+                    <button
+                      type="button"
+                      className="button button-outline full"
+                      disabled={!!busy}
+                      onClick={() =>
+                        action("generate-invoice", {
+                          payoutAddress: payoutAddress.trim() || undefined,
+                        })
+                      }
+                    >
+                      {busy === "generate-invoice" ? <LoaderCircle className="spin" size={14} /> : <Zap size={14} />}
+                      Let the app create my invoice
+                    </button>
+                    <p>
+                      No Fiber wallet or receiving node? The app can create a receiving invoice on its operator-managed testnet node for you. The team’s test CKB reward is confirmed on that node; add your CKB testnet address below so the operator can forward it to you after payment.
+                    </p>
+                    <div className="field">
+                      <label htmlFor="payout-address">CKB address to forward the reward (optional)</label>
+                      <input
+                        id="payout-address"
+                        type="text"
+                        value={payoutAddress}
+                        onChange={(e) => setPayoutAddress(e.target.value)}
+                        maxLength={200}
+                        placeholder="ckt1…"
+                      />
+                    </div>
                     <div className="field">
                       <label htmlFor="invoice">
                         {ready || failed
@@ -632,6 +660,13 @@ function ReportContent() {
                     <strong>Payment hash</strong>
                     <br />
                     {report.paymentHash}
+                  </p>
+                )}
+                {report.payoutAddress && (
+                  <p className="payment-hash">
+                    <strong>Forward reward to</strong>
+                    <br />
+                    {report.payoutAddress}
                   </p>
                 )}
                 {report.fee && paid && (

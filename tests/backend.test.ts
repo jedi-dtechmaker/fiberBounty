@@ -465,6 +465,51 @@ test("invoice amount, expiration, author and historical payment hash uniqueness 
   assert.equal((await service.getReport(tester, second.id)).paymentStatus, "NONE");
 });
 
+test("testers without a Fiber wallet can use the operator receiving node", async () => {
+  const { team, tester } = await users();
+  const { report } = (await accepted(team, tester));
+  const calls: Array<{ amount: string; description: string }> = [];
+  const createInvoice = async (amount: string, description: string) => {
+    calls.push({ amount, description });
+    return { invoice: "fibtoperatorreceiverinvoice" };
+  };
+  const address = "ckt1qrfrwcdnvssswdwpn3s9v8fp87emat306ctjwsm3nmlkjg8qyza2cqgqqx0r8ye9e2hqd7sc9wpxxvlul6ynzltyvqftele3";
+  await assert.rejects(
+    service.generateOperatorInvoice(team, report.id, {}, gateway(), createInvoice),
+    isStatus(403),
+  );
+  const ready = await service.generateOperatorInvoice(
+    tester,
+    report.id,
+    { payoutAddress: address },
+    gateway(),
+    createInvoice,
+  );
+  assert.equal(ready.paymentStatus, "READY");
+  assert.equal(ready.invoice, "fibtoperatorreceiverinvoice");
+  assert.equal(ready.payoutAddress, address);
+  assert.deepEqual(calls, [
+    { amount: "1.25", description: "FiberBounty accepted report reward" },
+  ]);
+  const offline = await accepted(team, tester, 1);
+  await assert.rejects(
+    service.generateOperatorInvoice(
+      tester,
+      offline.report.id,
+      {},
+      gateway(),
+      async () => {
+        throw new Error("node offline");
+      },
+    ),
+    isStatus(503),
+  );
+  assert.equal(
+    (await service.getReport(tester, offline.report.id)).paymentStatus,
+    "NONE",
+  );
+});
+
 test("concurrent pay requests reserve one attempt before sending", async () => {
   const { team, tester } = await users();
   (await auth.authorizePayer(team.email));

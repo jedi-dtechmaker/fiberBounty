@@ -87,6 +87,8 @@ Registration and sign-in use email and password. Set `SMTP_HOST`, `SMTP_PORT`, `
 
 Signed-in users can connect a JoyID CKB testnet wallet from their workspace. The connection is held in the current browser tab and can be disconnected there. A team may choose to publish an address on its profile and remove it later. Published addresses are self-reported: ownership and funds are not verified, and rewards are not secured by them. The connection does not sign the user in or create a Fiber invoice: testers still need an invoice from a Fiber receiving node to receive a reward.
 
+If a tester has no JoyID or Fiber wallet, an accepted report offers **Let the app create my invoice**. The backend creates a receiving invoice for the exact reward on the operator's configured receiver node (`FIBER_RECEIVER_RPC_URL`) and attaches it with the same validation as a pasted invoice. The tester can also record a CKB testnet forwarding address so the operator can forward the confirmed test CKB reward after payment. This is a demo/testnet fallback, not a shared wallet: the reward settles on the operator's receiving node, and payment still requires an explicitly authorized team.
+
 To review appeals, an operator can authorize one existing verified account with `npm run moderation:authorize -- moderator@example.com`. The moderator cannot review their own bounty or report. If an appeal is valid and a reward slot remains, the report becomes accepted; if all slots are filled, the decision records that the report was valid without creating a new payout. This is a review process, not escrow.
 
 ## Stack and structure

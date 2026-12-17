@@ -40,7 +40,8 @@ const schema = `
       status TEXT NOT NULL DEFAULT 'SUBMITTED' CHECK(status IN ('SUBMITTED','ACCEPTED','REJECTED')),
       feedback TEXT, created_at TEXT NOT NULL, reviewed_at TEXT,
       payment_status TEXT NOT NULL DEFAULT 'NONE' CHECK(payment_status IN ('NONE','READY','PENDING','PAID','FAILED')),
-      invoice TEXT, payment_hash TEXT, invoice_expires_at INTEGER, payment_error TEXT, paid_at TEXT, fee_atomic TEXT
+      invoice TEXT, payment_hash TEXT, invoice_expires_at INTEGER, payment_error TEXT, paid_at TEXT, fee_atomic TEXT,
+      payout_address TEXT
     );
     CREATE TABLE IF NOT EXISTS payment_attempts (
       payment_hash TEXT PRIMARY KEY, report_id TEXT NOT NULL REFERENCES reports(id), invoice TEXT NOT NULL,
@@ -89,6 +90,7 @@ async function ready(): Promise<Client> {
     for (const [table, column, definition] of [
       ["users", "email_verified_at", "TEXT"],
       ["payment_attempts", "send_started_at", "INTEGER"],
+      ["reports", "payout_address", "TEXT"],
       ["tasks", "priority", "TEXT NOT NULL DEFAULT 'MEDIUM' CHECK(priority IN ('LOW','MEDIUM','HIGH'))"],
     ]) {
       const result = await current.execute(`PRAGMA table_info(${table})`);

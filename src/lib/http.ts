@@ -312,6 +312,12 @@ export async function handle(request: Request): Promise<Response> {
             ),
           });
         }
+        if (action === "generate-invoice") {
+          await auth.rateLimit(`invoice:${user.id}`, 30, 60000);
+          return json({
+            report: await service.generateOperatorInvoice(user, id, await jsonBody(request)),
+          });
+        }
         if (action === "pay") {
           await auth.rateLimit(`pay:${user.id}`, 30, 60000);
           return json({ report: await service.payReport(user, id) });

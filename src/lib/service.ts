@@ -13,7 +13,7 @@ const taskSelect = `SELECT t.*, u.name AS owner_name,
   FROM tasks t JOIN users u ON u.id=t.owner_id`;
 const reportSelect = `SELECT r.id,r.task_id,r.author_id,r.title,r.steps,r.expected,r.actual,r.environment,
   r.status,r.feedback,r.created_at,r.reviewed_at,r.payment_status,r.invoice,r.payment_hash,r.payment_error,
-  r.paid_at,r.fee_atomic,r.invoice_expires_at, (r.evidence IS NOT NULL) AS has_evidence,
+  r.paid_at,r.fee_atomic,r.invoice_expires_at,r.payout_address, (r.evidence IS NOT NULL) AS has_evidence,
   t.owner_id,t.title AS task_title,t.product_name,t.reward_atomic,u.name AS author_name,
   a.status AS appeal_status,a.reason AS appeal_reason,a.resolution AS appeal_resolution
   FROM reports r JOIN tasks t ON t.id=r.task_id JOIN users u ON u.id=r.author_id LEFT JOIN report_appeals a ON a.report_id=r.id`;
@@ -65,6 +65,7 @@ function reportData(row: Row): Report {
         paymentError: row.payment_error as string | null,
         paidAt: row.paid_at as string | null,
         fee: row.fee_atomic === null ? null : fiber.fromAtomic(String(row.fee_atomic)),
+        payoutAddress: row.payout_address as string | null,
         appeal: row.appeal_status ? { status: row.appeal_status as "PENDING" | "REJECTION_UPHELD" | "ACCEPTED" | "VALID_NO_SLOT", reason: String(row.appeal_reason), resolution: row.appeal_resolution as string | null } : null,
     };
 }
@@ -217,8 +218,16 @@ export async function resolveAppeal(user: User, id: string, input: unknown): Pro
     });
     return await getReport(user, id);
 }
+function payoutAddress(value: unknown): string | null | undefined {
+    if (value === undefined || value === null || value === "")
+        return undefined;
+    assert(typeof value === "string" && /^ckt1[023456789acdefghjklmnpqrstuvwxyz]{20,200}$/.test(value), 400, "Provide a valid-looking CKB testnet address to forward your reward.");
+    return value;
+}
 export async function attachInvoice(user: User, id: string, input: unknown, gateway: Gateway = fiber): Promise<Report> {
-    const invoice = v.text(v.object(input).invoice, "Fiber invoice", 10, 16000);
+    const body = v.object(input);
+    const invoice = v.text(body.invoice, "Fiber invoice", 10, 16000);
+    const forwardTo = payoutAddress(body.payoutAddress);
     const initial = await reportRow(user, id);
     assert(initial.author_id === user.id, 403, "Only the report author can attach a payout invoice.");
     assert(initial.status === "ACCEPTED", 409, "The team must accept this report before you request payment.");
@@ -253,11 +262,37 @@ export async function attachInvoice(user: User, id: string, input: unknown, gate
                 .prepare("INSERT INTO payment_attempts(payment_hash,report_id,invoice,status,created_at,updated_at) VALUES(?,?,?,?,?,?)")
                 .run(parsed.paymentHash, id, parsed.invoice, "READY", now, now);
         }
-        await db()
-            .prepare("UPDATE reports SET invoice=?,payment_hash=?,invoice_expires_at=?,payment_status='READY',payment_error=NULL,fee_atomic=NULL WHERE id=?")
-            .run(parsed.invoice, parsed.paymentHash, parsed.expiresAt, id);
+        if (forwardTo === undefined) {
+            await db()
+                .prepare("UPDATE reports SET invoice=?,payment_hash=?,invoice_expires_at=?,payment_status='READY',payment_error=NULL,fee_atomic=NULL WHERE id=?")
+                .run(parsed.invoice, parsed.paymentHash, parsed.expiresAt, id);
+        }
+        else {
+            await db()
+                .prepare("UPDATE reports SET invoice=?,payment_hash=?,invoice_expires_at=?,payment_status='READY',payment_error=NULL,fee_atomic=NULL,payout_address=? WHERE id=?")
+                .run(parsed.invoice, parsed.paymentHash, parsed.expiresAt, forwardTo, id);
+        }
     });
     return await getReport(user, id);
+}
+type InvoiceCreator = (amount: string, description: string) => Promise<{ invoice: string }>;
+/** Fallback when a tester cannot run a Fiber wallet: create the invoice on the operator's receiving node. */
+export async function generateOperatorInvoice(user: User, id: string, input: unknown = {}, gateway: Gateway = fiber, createInvoice: InvoiceCreator = fiber.createReceivingInvoice): Promise<Report> {
+    const body = v.object(input);
+    const forwardTo = payoutAddress(body.payoutAddress);
+    const initial = await reportRow(user, id);
+    assert(initial.author_id === user.id, 403, "Only the report author can request a payout invoice.");
+    assert(initial.status === "ACCEPTED", 409, "The team must accept this report before you request payment.");
+    assert(!["PENDING", "PAID"].includes(String(initial.payment_status)), 409, "This payment has already been sent. Check its status instead.");
+    let invoice: string;
+    try {
+        const created = await createInvoice(fiber.fromAtomic(String(initial.reward_atomic)), "FiberBounty accepted report reward");
+        invoice = created.invoice;
+    }
+    catch {
+        throw new AppError(503, "The app's testnet receiving node is not configured or unavailable. Paste your own Fiber invoice or try again later.");
+    }
+    return await attachInvoice(user, id, { invoice, ...(forwardTo === undefined ? {} : { payoutAddress: forwardTo }) }, gateway);
 }
 async function savePaymentResult(id: string, hash: string, result: Awaited<ReturnType<Gateway["getPayment"]>>) {
     assert(result.paymentHash === hash, 502, "The Fiber node returned a different payment hash.");

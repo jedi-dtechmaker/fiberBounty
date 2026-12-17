@@ -55,6 +55,7 @@ export interface Report {
   paymentError: string | null;
   paidAt: string | null;
   fee: string | null;
+  payoutAddress: string | null;
   appeal: { status: "PENDING" | "REJECTION_UPHELD" | "ACCEPTED" | "VALID_NO_SLOT"; reason: string; resolution: string | null } | null;
 }
 export interface Dashboard {
